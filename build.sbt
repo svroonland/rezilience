@@ -9,7 +9,7 @@ val mainScala     = "2.13.18"
 val scala3Version =
   "3.3.9" // Keep at the latest Scala 3.3 LTS version. Libraries published with 3.9 cannot be read by <3.9 versions
 val allScala         = Seq(mainScala, scala3Version)
-val zioVersion       = "2.1.27"
+val zioVersion       = "2.1.28"
 val zioConfigVersion = "4.0.8" // 4.1.x is built with Scala 3.9 and is incompatible with Scala 3.3 LTS
 
 lazy val commonJvmSettings = Seq(
