@@ -25,3 +25,13 @@ ZIO.scoped {
 ```
 
 _NOTE: for typical use cases of resource usage protection, limiting the number of concurrent calls/usage is preferable over limiting the rate of calls. See this [excellent talk by Jon Moore](https://www.youtube.com/watch?v=m64SWl9bfvk) on the subject.
+
+## Metrics
+
+When `RateLimiter.make` is called with the `metricLabels` parameter, the following metrics will be recorded, tagged with the given labels:
+
+* rezilience_rate_limiter_queued: current number of calls waiting in the queue
+* rezilience_rate_limiter_enqueued: total number of calls that have been queued
+* rezilience_rate_limiter_queued_time: distribution of time (in milliseconds) spent waiting in the queue before a call starts
+
+See [ZIO metrics documentation](https://zio.dev/reference/observability/metrics/) for more information on how to integrate this with your observability tooling.

@@ -1,6 +1,9 @@
 package nl.vroste.rezilience
+import zio.metrics.{ Metric, MetricLabel }
 import zio.stream.ZStream
 import zio.{ durationInt, Duration, _ }
+
+import java.util.concurrent.TimeUnit
 
 /**
  * Limits the number of calls to a resource to a maximum amount in some interval
@@ -47,35 +50,90 @@ object RateLimiter {
    *   Maximum number of calls in each interval
    * @param interval
    *   Interval duration
+   * @param metricLabels
+   *   Set of labels to annotate metrics with, to distinguish this rate limiter from others in the same application. No
+   *   metrics are recorded if None is passed.
    * @return
    *   RateLimiter
    */
-  def make(max: Int, interval: Duration = 1.second): ZIO[Scope, Nothing, RateLimiter] =
+  def make(
+    max: Int,
+    interval: Duration = 1.second,
+    metricLabels: Option[Set[MetricLabel]] = None
+  ): ZIO[Scope, Nothing, RateLimiter] =
     for {
       q <- Queue
-             .bounded[(Ref[Boolean], UIO[Any])](
+             .bounded[(Ref[Boolean], UIO[Any], Long)](
                Util.nextPow2(max)
              ) // Power of two because it is a more efficient queue implementation
-      _ <- ZStream
-             .fromQueue(q, maxChunkSize = 1)
-             .filterZIO { case (interrupted, _) => interrupted.get.map(!_) }
-             .throttleShape(max.toLong, interval, max.toLong)(_.size.toLong)
-             .mapZIOParUnordered(Int.MaxValue) { case (_, effect) => effect }
-             .runDrain
-             .forkScoped
+      metrics = metricLabels.map(RateLimiterMetrics(_))
+      _      <- initializeMetrics(metrics)
+      _      <- ZStream
+                  .fromQueue(q, maxChunkSize = 1)
+                  .filterZIO { case (interrupted, _, _) => interrupted.get.map(!_) }
+                  .throttleShape(max.toLong, interval, max.toLong)(_.size.toLong)
+                  .mapZIOParUnordered(Int.MaxValue) { case (_, effect, _) => effect }
+                  .runDrain
+                  .forkScoped
     } yield new RateLimiter {
       override def apply[R, E, A](task: ZIO[R, E, A]): ZIO[R, E, A] = for {
         start                  <- Promise.make[Nothing, Unit]
         done                   <- Promise.make[Nothing, Unit]
         interruptedRef         <- Ref.make(false)
-        action                  = start.succeed(()) *> done.await
-        onInterruptOrCompletion = interruptedRef.set(true) *> done.succeed(())
+        enqueuedRef            <- Ref.make(false)
+        enqueueTime            <- Clock.currentTime(TimeUnit.MILLISECONDS)
+        action                  = start.succeed(()) *> recordStart(metrics, enqueueTime) *> done.await
+        onInterruptOrCompletion =
+          ZIO.uninterruptible {
+            ZIO.whenZIO(enqueuedRef.get.zipWith(start.isDone)(_ && !_))(
+              withMetrics(metrics)(_.queued.decrement).ignore
+            ) *> interruptedRef.set(true) *> done.succeed(())
+          }
         result                 <-
           ZIO.scoped[R] {
-            ZIO.acquireReleaseInterruptible(q.offer((interruptedRef, action)).onInterrupt(onInterruptOrCompletion))(
-              onInterruptOrCompletion
-            ) *> start.await *> task
+            ZIO.acquireReleaseInterruptible(
+              q.offer((interruptedRef, action, enqueueTime))
+                .flatMap {
+                  case true  =>
+                    ZIO.uninterruptible(
+                      enqueuedRef.set(true) *> withMetrics(metrics)(m => m.queued.increment *> m.enqueued.increment)
+                    )
+                  case false => ZIO.unit
+                }
+                .onInterrupt(onInterruptOrCompletion)
+            )(onInterruptOrCompletion) *> start.await *> task
           }
       } yield result
     }
+
+  private def recordStart(metrics: Option[RateLimiterMetrics], enqueueTime: Long): UIO[Unit] =
+    withMetrics(metrics) { m =>
+      Clock.currentTime(TimeUnit.MILLISECONDS).flatMap { now =>
+        val queuedTime = (now - enqueueTime).toDouble
+        m.queued.decrement *> m.queuedTime.update(queuedTime)
+      }
+    }
+
+  private def withMetrics(metrics: Option[RateLimiterMetrics])(f: RateLimiterMetrics => UIO[Unit]): UIO[Unit] =
+    ZIO.fromOption(metrics).flatMap(f).ignore
+
+  private def initializeMetrics(metrics: Option[RateLimiterMetrics]): UIO[Unit] =
+    withMetrics(metrics)(m => m.queued.set(0.0) *> m.enqueued.update(0L))
+
+  private[rezilience] case class RateLimiterMetrics(
+    queued: Metric.Gauge[Double],
+    enqueued: Metric.Counter[Long],
+    queuedTime: Metric.Summary[Double]
+  )
+
+  private object RateLimiterMetrics {
+    def apply(labels: Set[MetricLabel]): RateLimiterMetrics =
+      RateLimiterMetrics(
+        queued = Metric.gauge("rezilience_rate_limiter_queued").tagged(labels),
+        enqueued = Metric.counter("rezilience_rate_limiter_enqueued").tagged(labels),
+        queuedTime = Metric
+          .summary("rezilience_rate_limiter_queued_time", 1.minute, 1000, 0.03, Chunk(0.5, 0.9, 0.99))
+          .tagged(labels)
+      )
+  }
 }
