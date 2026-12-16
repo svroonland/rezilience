@@ -8,7 +8,14 @@ import zio.test._
 import java.time.Instant
 
 object RateLimiterSpec extends ZIOSpecDefault {
+  import MetricsTestSyntax._
+
   override def spec = suite("RateLimiter")(
+    behaviorSuite,
+    metricsSuite
+  ) @@ timeout(10.seconds) @@ diagnose(10.seconds) @@ nonFlaky
+
+  def behaviorSuite = suite("behavior")(
     test("execute up to max calls immediately") {
       ZIO.scoped {
         for {
@@ -158,78 +165,79 @@ object RateLimiterSpec extends ZIOSpecDefault {
           _        <- f1.join
         } yield assertCompletes
       }
+    }
+  )
+
+  def metricsSuite = suite("metrics")(
+    test("has suitable initial metric values") {
+      import Metrics._
+      for {
+        labels     <- ZIO.randomWith(_.nextUUID).map(uuid => Set(MetricLabel("test_id", uuid.toString)))
+        _          <- RateLimiter.make(10, 1.second, metricLabels = Some(labels))
+        queued     <- metricQueuedKey(labels).current[MetricState.Gauge]
+        enqueued   <- metricEnqueuedKey(labels).current[MetricState.Counter]
+        queuedTime <- metricQueuedTimeKey(labels).current[MetricState.Summary]
+      } yield assertTrue(
+        queued.get.value == 0.0,
+        enqueued.get.count == 0,
+        queuedTime.isEmpty
+      )
     },
-    suite("metrics")(
-      test("has suitable initial metric values") {
-        import Metrics._
+    test("tracks enqueued and queued metrics") {
+      import Metrics._
+      ZIO.scoped {
         for {
-          labels     <- ZIO.randomWith(_.nextUUID).map(uuid => Set(MetricLabel("test_id", uuid.toString)))
-          _          <- RateLimiter.make(10, 1.second, metricLabels = Some(labels))
-          queued     <- metricQueuedKey(labels).current[MetricState.Gauge]
-          enqueued   <- metricEnqueuedKey(labels).current[MetricState.Counter]
-          queuedTime <- metricQueuedTimeKey(labels).current[MetricState.Summary]
+          labels   <- ZIO.randomWith(_.nextUUID).map(uuid => Set(MetricLabel("test_id", uuid.toString)))
+          rl       <- RateLimiter.make(1, 1.second, metricLabels = Some(labels))
+          // First call starts immediately, second one is queued
+          _        <- rl(ZIO.unit)
+          fib      <- rl(ZIO.unit).fork
+          _        <- fib.status.repeatUntil(_.isSuspended)
+          queued   <- metricQueuedKey(labels).current[MetricState.Gauge]
+          enqueued <- metricEnqueuedKey(labels).current[MetricState.Counter]
+          _        <- TestClock.adjust(1.second) *> fib.join
         } yield assertTrue(
-          queued.get.value == 0.0,
-          enqueued.get.count == 0,
-          queuedTime.isEmpty
+          queued.get.value == 1.0,
+          enqueued.get.count == 2
         )
-      },
-      test("tracks enqueued and queued metrics") {
-        import Metrics._
-        ZIO.scoped {
-          for {
-            labels   <- ZIO.randomWith(_.nextUUID).map(uuid => Set(MetricLabel("test_id", uuid.toString)))
-            rl       <- RateLimiter.make(1, 1.second, metricLabels = Some(labels))
-            // First call starts immediately, second one is queued
-            _        <- rl(ZIO.unit)
-            fib      <- rl(ZIO.unit).fork
-            _        <- fib.status.repeatUntil(_.isSuspended)
-            queued   <- metricQueuedKey(labels).current[MetricState.Gauge]
-            enqueued <- metricEnqueuedKey(labels).current[MetricState.Counter]
-            _        <- TestClock.adjust(1.second) *> fib.join
-          } yield assertTrue(
-            queued.get.value == 1.0,
-            enqueued.get.count == 2
-          )
-        }
-      },
-      test("decrements queued gauge when a call is interrupted before starting") {
-        import Metrics._
-        ZIO.scoped {
-          for {
-            labels      <- ZIO.randomWith(_.nextUUID).map(uuid => Set(MetricLabel("test_id", uuid.toString)))
-            rl          <- RateLimiter.make(1, 1.second, metricLabels = Some(labels))
-            // First call consumes the token
-            _           <- rl(ZIO.unit)
-            // Second call is queued and then interrupted
-            fib         <- rl(ZIO.unit).fork
-            _           <- fib.status.repeatUntil(_.isSuspended)
-            _           <- fib.interrupt
-            queued      <- metricQueuedKey(labels).current[MetricState.Gauge]
-            enqueuedOpt <- metricEnqueuedKey(labels).current[MetricState.Counter]
-          } yield assertTrue(queued.get.value == 0.0, enqueuedOpt.isDefined)
-        }
-      },
-      test("records queued time distribution") {
-        import Metrics._
-        ZIO.scoped {
-          for {
-            labels  <- ZIO.randomWith(_.nextUUID).map(uuid => Set(MetricLabel("test_id", uuid.toString)))
-            rl      <- RateLimiter.make(1, 1.second, metricLabels = Some(labels))
-            _       <- rl(ZIO.unit)
-            fib     <- rl(ZIO.unit).fork
-            _       <- fib.status.repeatUntil(_.isSuspended)
-            _       <- TestClock.adjust(1.second)
-            _       <- fib.join
-            summary <- metricQueuedTimeKey(labels).current[MetricState.Summary]
-          } yield assertTrue(
-            summary.get.count == 2,
-            summary.get.max >= 1000.0
-          )
-        }
       }
-    ) @@ withLiveRandom
-  ) @@ timeout(10.seconds) @@ diagnose(10.seconds) @@ nonFlaky
+    },
+    test("decrements queued gauge when a call is interrupted before starting") {
+      import Metrics._
+      ZIO.scoped {
+        for {
+          labels      <- ZIO.randomWith(_.nextUUID).map(uuid => Set(MetricLabel("test_id", uuid.toString)))
+          rl          <- RateLimiter.make(1, 1.second, metricLabels = Some(labels))
+          // First call consumes the token
+          _           <- rl(ZIO.unit)
+          // Second call is queued and then interrupted
+          fib         <- rl(ZIO.unit).fork
+          _           <- fib.status.repeatUntil(_.isSuspended)
+          _           <- fib.interrupt
+          queued      <- metricQueuedKey(labels).current[MetricState.Gauge]
+          enqueuedOpt <- metricEnqueuedKey(labels).current[MetricState.Counter]
+        } yield assertTrue(queued.get.value == 0.0, enqueuedOpt.isDefined)
+      }
+    },
+    test("records queued time distribution") {
+      import Metrics._
+      ZIO.scoped {
+        for {
+          labels  <- ZIO.randomWith(_.nextUUID).map(uuid => Set(MetricLabel("test_id", uuid.toString)))
+          rl      <- RateLimiter.make(1, 1.second, metricLabels = Some(labels))
+          _       <- rl(ZIO.unit)
+          fib     <- rl(ZIO.unit).fork
+          _       <- fib.status.repeatUntil(_.isSuspended)
+          _       <- TestClock.adjust(1.second)
+          _       <- fib.join
+          summary <- metricQueuedTimeKey(labels).current[MetricState.Summary]
+        } yield assertTrue(
+          summary.get.count == 2,
+          summary.get.max >= 1000.0
+        )
+      }
+    }
+  ) @@ withLiveRandom
 
   object Metrics {
     val metricQueuedKey = MetricKey.gauge("rezilience_rate_limiter_queued").tagged(_: Set[MetricLabel])
@@ -241,15 +249,5 @@ object RateLimiterSpec extends ZIOSpecDefault {
       MetricKey
         .summary("rezilience_rate_limiter_queued_time", 1.minute, 1000, 0.03, Chunk(0.5, 0.9, 0.99))
         .tagged(_: Set[MetricLabel])
-
-    implicit class MetricKeyOps[Type](val metricKey: MetricKey[Type]) extends AnyVal {
-      def current[Out <: MetricState[Type]]: Task[Option[Out]] =
-        ZIO.metrics.map {
-          _.metrics.collectFirst {
-            case metricPair if metricPair.metricKey == metricKey =>
-              metricPair.metricState.asInstanceOf[Out]
-          }
-        }
-    }
   }
 }
