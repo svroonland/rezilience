@@ -97,13 +97,13 @@ object RateLimiter {
           ZIO.scoped[R] {
             ZIO.acquireReleaseInterruptible(
               q.offer((interruptedRef, action, enqueueTime))
-                .flatMap {
-                  case true  =>
+                .flatMap(offered =>
+                  ZIO.when(offered) {
                     ZIO.uninterruptible(
                       enqueuedRef.set(true) *> withMetrics(metrics)(m => m.queued.increment *> m.enqueued.increment)
                     )
-                  case false => ZIO.unit
-                }
+                  }
+                )
                 .onInterrupt(onInterruptOrCompletion)
             )(onInterruptOrCompletion) *> start.await *> task
           }
