@@ -1,5 +1,5 @@
 package nl.vroste.rezilience
-import zio.metrics.{ Metric, MetricLabel }
+import zio.metrics.{ Metric, MetricKeyType, MetricLabel }
 import zio.stream.ZStream
 import zio.{ durationInt, Duration, _ }
 
@@ -53,20 +53,24 @@ object RateLimiter {
    * @param metricLabels
    *   Set of labels to annotate metrics with, to distinguish this rate limiter from others in the same application. No
    *   metrics are recorded if None is passed.
+   * @param queuedTimeBuckets
+   *   Upper boundaries (in milliseconds) for the `rezilience_rate_limiter_queued_time` histogram buckets. Only used
+   *   when `metricLabels` is provided.
    * @return
    *   RateLimiter
    */
   def make(
     max: Int,
     interval: Duration = 1.second,
-    metricLabels: Option[Set[MetricLabel]] = None
+    metricLabels: Option[Set[MetricLabel]] = None,
+    queuedTimeBuckets: Chunk[Double] = DefaultQueuedTimeBuckets
   ): ZIO[Scope, Nothing, RateLimiter] =
     for {
       q <- Queue
              .bounded[(Ref[Boolean], UIO[Any], Long)](
                Util.nextPow2(max)
              ) // Power of two because it is a more efficient queue implementation
-      metrics = metricLabels.map(RateLimiterMetrics(_))
+      metrics = metricLabels.map(RateLimiterMetrics(_, queuedTimeBuckets))
       _      <- initializeMetrics(metrics)
       _      <- ZStream
                   .fromQueue(q, maxChunkSize = 1)
@@ -82,7 +86,7 @@ object RateLimiter {
         interruptedRef         <- Ref.make(false)
         enqueuedRef            <- Ref.make(false)
         enqueueTime            <- Clock.currentTime(TimeUnit.MILLISECONDS)
-        action                  = start.succeed(()) *> recordStart(metrics, enqueueTime) *> done.await
+        action                  = recordStart(metrics, enqueueTime) *> start.succeed(()) *> done.await
         onInterruptOrCompletion =
           ZIO.uninterruptible {
             ZIO.whenZIO(enqueuedRef.get.zipWith(start.isDone)(_ && !_))(
@@ -123,17 +127,22 @@ object RateLimiter {
   private[rezilience] case class RateLimiterMetrics(
     queued: Metric.Gauge[Double],
     enqueued: Metric.Counter[Long],
-    queuedTime: Metric.Summary[Double]
+    queuedTime: Metric.Histogram[Double]
   )
 
   private object RateLimiterMetrics {
-    def apply(labels: Set[MetricLabel]): RateLimiterMetrics =
+    def apply(labels: Set[MetricLabel], queuedTimeBuckets: Chunk[Double]): RateLimiterMetrics =
       RateLimiterMetrics(
         queued = Metric.gauge("rezilience_rate_limiter_queued").tagged(labels),
         enqueued = Metric.counter("rezilience_rate_limiter_enqueued").tagged(labels),
         queuedTime = Metric
-          .summary("rezilience_rate_limiter_queued_time", 1.minute, 1000, 0.03, Chunk(0.5, 0.9, 0.99))
+          .histogram(
+            "rezilience_rate_limiter_queued_time",
+            MetricKeyType.Histogram.Boundaries.fromChunk(queuedTimeBuckets)
+          )
           .tagged(labels)
       )
   }
+
+  private val DefaultQueuedTimeBuckets: Chunk[Double] = Chunk(10.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 10000.0)
 }

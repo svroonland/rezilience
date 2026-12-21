@@ -32,6 +32,8 @@ When `RateLimiter.make` is called with the `metricLabels` parameter, the followi
 
 * rezilience_rate_limiter_queued: current number of calls waiting in the queue
 * rezilience_rate_limiter_enqueued: total number of calls that have been queued
-* rezilience_rate_limiter_queued_time: distribution of time (in milliseconds) spent waiting in the queue before a call starts
+* rezilience_rate_limiter_queued_time: histogram of time (in milliseconds) spent waiting in the queue before a call starts
+
+The bucket boundaries for `rezilience_rate_limiter_queued_time` can be customized via the `queuedTimeBuckets` parameter. The default buckets (in milliseconds) are `10, 100, 250, 500, 1000, 2500, 10000`.
 
 See [ZIO metrics documentation](https://zio.dev/reference/observability/metrics/) for more information on how to integrate this with your observability tooling.
