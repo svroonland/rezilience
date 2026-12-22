@@ -9,6 +9,8 @@ import zio.test.TestAspect.{ nonFlaky, withLiveRandom }
 import zio.test._
 
 object CircuitBreakerSpec extends ZIOSpecDefault {
+  import MetricsTestSyntax._
+
   sealed trait Error
   case object MyCallError     extends Error
   case object MyNotFatalError extends Error
@@ -388,16 +390,6 @@ object CircuitBreakerSpec extends ZIOSpecDefault {
 
     val metricRejectedKey =
       MetricKey.counter("rezilience_circuit_breaker_calls_rejected").tagged(_: Set[MetricLabel])
-
-    implicit class MetricKeyOps[Type](val metricKey: MetricKey[Type]) extends AnyVal {
-      def current[Out <: MetricState[Type]]: Task[Option[Out]] =
-        ZIO.metrics.map {
-          _.metrics.collectFirst {
-            case metricPair if metricPair.metricKey == metricKey =>
-              metricPair.metricState.asInstanceOf[Out]
-          }
-        }
-    }
   }
 
 }

@@ -1,13 +1,21 @@
 package nl.vroste.rezilience
 import zio._
+import zio.metrics.{ MetricKey, MetricKeyType, MetricLabel, MetricState }
 import zio.test.Assertion._
-import zio.test.TestAspect.{ diagnose, nonFlaky, timeout }
+import zio.test.TestAspect.{ diagnose, nonFlaky, timeout, withLiveRandom }
 import zio.test._
 
 import java.time.Instant
 
 object RateLimiterSpec extends ZIOSpecDefault {
+  import MetricsTestSyntax._
+
   override def spec = suite("RateLimiter")(
+    behaviorSuite,
+    metricsSuite
+  ) @@ timeout(10.seconds) @@ diagnose(10.seconds) @@ nonFlaky
+
+  def behaviorSuite = suite("behavior")(
     test("execute up to max calls immediately") {
       ZIO.scoped {
         for {
@@ -158,5 +166,90 @@ object RateLimiterSpec extends ZIOSpecDefault {
         } yield assertCompletes
       }
     }
-  ) @@ timeout(10.seconds) @@ diagnose(10.seconds) @@ nonFlaky
+  )
+
+  def metricsSuite = suite("metrics")(
+    test("has suitable initial metric values") {
+      import Metrics._
+      for {
+        labels     <- ZIO.randomWith(_.nextUUID).map(uuid => Set(MetricLabel("test_id", uuid.toString)))
+        _          <- RateLimiter.make(10, 1.second, metricLabels = Some(labels), queuedTimeBuckets = testBuckets)
+        queued     <- metricQueuedKey(labels).current[MetricState.Gauge]
+        enqueued   <- metricEnqueuedKey(labels).current[MetricState.Counter]
+        queuedTime <- metricQueuedTimeKey(labels, testBuckets).current[MetricState.Histogram]
+      } yield assertTrue(
+        queued.get.value == 0.0,
+        enqueued.get.count == 0,
+        queuedTime.isEmpty
+      )
+    },
+    test("tracks enqueued and queued metrics") {
+      import Metrics._
+      ZIO.scoped {
+        for {
+          labels   <- ZIO.randomWith(_.nextUUID).map(uuid => Set(MetricLabel("test_id", uuid.toString)))
+          rl       <- RateLimiter.make(1, 1.second, metricLabels = Some(labels), queuedTimeBuckets = testBuckets)
+          // First call starts immediately, second one is queued
+          _        <- rl(ZIO.unit)
+          fib      <- rl(ZIO.unit).fork
+          _        <- fib.status.repeatUntil(_.isSuspended)
+          queued   <- metricQueuedKey(labels).current[MetricState.Gauge]
+          enqueued <- metricEnqueuedKey(labels).current[MetricState.Counter]
+          _        <- TestClock.adjust(1.second) *> fib.join
+        } yield assertTrue(
+          queued.get.value == 1.0,
+          enqueued.get.count == 2
+        )
+      }
+    },
+    test("decrements queued gauge when a call is interrupted before starting") {
+      import Metrics._
+      ZIO.scoped {
+        for {
+          labels      <- ZIO.randomWith(_.nextUUID).map(uuid => Set(MetricLabel("test_id", uuid.toString)))
+          rl          <- RateLimiter.make(1, 1.second, metricLabels = Some(labels), queuedTimeBuckets = testBuckets)
+          // First call consumes the token
+          _           <- rl(ZIO.unit)
+          // Second call is queued and then interrupted
+          fib         <- rl(ZIO.unit).fork
+          _           <- fib.status.repeatUntil(_.isSuspended)
+          _           <- fib.interrupt
+          queued      <- metricQueuedKey(labels).current[MetricState.Gauge]
+          enqueuedOpt <- metricEnqueuedKey(labels).current[MetricState.Counter]
+        } yield assertTrue(queued.get.value == 0.0, enqueuedOpt.isDefined)
+      }
+    },
+    test("records queued time distribution") {
+      import Metrics._
+      ZIO.scoped {
+        for {
+          labels    <- ZIO.randomWith(_.nextUUID).map(uuid => Set(MetricLabel("test_id", uuid.toString)))
+          rl        <- RateLimiter.make(1, 1.second, metricLabels = Some(labels), queuedTimeBuckets = testBuckets)
+          _         <- rl(ZIO.unit)
+          fib       <- rl(ZIO.unit).fork
+          _         <- fib.status.repeatUntil(_.isSuspended)
+          _         <- TestClock.adjust(1.second)
+          _         <- fib.join
+          histogram <- metricQueuedTimeKey(labels, testBuckets).current[MetricState.Histogram]
+        } yield assertTrue(
+          histogram.get.count == 2,
+          histogram.get.max >= 1000.0
+        )
+      }
+    }
+  ) @@ withLiveRandom
+
+  object Metrics {
+    val testBuckets: Chunk[Double] = Chunk(100.0, 500.0, 1000.0, 2000.0)
+
+    val metricQueuedKey = MetricKey.gauge("rezilience_rate_limiter_queued").tagged(_: Set[MetricLabel])
+
+    val metricEnqueuedKey =
+      MetricKey.counter("rezilience_rate_limiter_enqueued").tagged(_: Set[MetricLabel])
+
+    def metricQueuedTimeKey(labels: Set[MetricLabel], buckets: Chunk[Double]): MetricKey.Histogram =
+      MetricKey
+        .histogram("rezilience_rate_limiter_queued_time", MetricKeyType.Histogram.Boundaries.fromChunk(buckets))
+        .tagged(labels)
+  }
 }
